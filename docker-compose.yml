@@ -1,0 +1,29 @@
+services:
+  facade:
+    build: ./facade
+    #command: uvicorn app:app --host 0.0.0.0 --port 8000 --workers 8
+    ports:
+      - "8000:8000"
+    depends_on:
+      - logging
+      - counter
+    networks:
+      - ms-net
+
+  logging:
+    build: ./logging
+    ports:
+      - "8001:8001"
+    networks:
+      - ms-net
+
+  counter:
+    build: ./counter
+    ports:
+      - "8002:8002"
+    networks:
+      - ms-net
+
+networks:
+  ms-net:
+    driver: bridge
