@@ -1,28 +1,107 @@
 services:
-  facade:
-    build: ./facade
-    #command: uvicorn app:app --host 0.0.0.0 --port 8000 --workers 8
+ postgres:
+    image: postgres:16-alpine
+    restart: always
+    environment:
+      POSTGRES_DB: counterdb
+      POSTGRES_USER: counteruser
+      POSTGRES_PASSWORD: counterpass
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - ms-net
+ hazelcast1:
+    image: hazelcast/hazelcast:5.5.0
+    environment:
+      - HZ_CLUSTER_NAME=dev
+      - HZ_NETWORK_JOIN_DISCOVERY_STRATEGY=tcp-ip
+      - HZ_NETWORK_JOIN_TCP_IP_MEMBERS=hazelcast1,hazelcast2,hazelcast3
+    networks:
+      - ms-net
+
+ hazelcast2:
+    image: hazelcast/hazelcast:5.5.0
+    environment:
+      - HZ_CLUSTER_NAME=dev
+      - HZ_NETWORK_JOIN_DISCOVERY_STRATEGY=tcp-ip
+      - HZ_NETWORK_JOIN_TCP_IP_MEMBERS=hazelcast1,hazelcast2,hazelcast3
+    networks:
+      - ms-net
+
+ hazelcast3:
+    image: hazelcast/hazelcast:5.5.0
+    environment:
+      - HZ_CLUSTER_NAME=dev
+      - HZ_NETWORK_JOIN_DISCOVERY_STRATEGY=tcp-ip
+      - HZ_NETWORK_JOIN_TCP_IP_MEMBERS=hazelcast1,hazelcast2,hazelcast3
+    networks:
+      - ms-net
+
+ facade-service:
+    build: ./facade-service
     ports:
       - "8000:8000"
     depends_on:
-      - logging
-      - counter
+      - logging-service1
+      - logging-service2
+      - logging-service3
+      - counter-service
+    environment:
+      - LOGGING_SERVICES=http://logging-service1:8000,http://logging-service2:8000,http://logging-service3:8000
     networks:
       - ms-net
 
-  logging:
-    build: ./logging
-    ports:
-      - "8001:8001"
+ logging-service1:
+    build: ./logging-service
+    depends_on:
+      - hazelcast1
+      - hazelcast2
+      - hazelcast3
+    environment:
+      - HAZELCAST_SERVERS=hazelcast1:5701,hazelcast2:5701,hazelcast3:5701
+      - CLUSTER_NAME=dev
     networks:
       - ms-net
 
-  counter:
-    build: ./counter
-    ports:
-      - "8002:8002"
+ logging-service2:
+    build: ./logging-service
+    depends_on:
+      - hazelcast1
+      - hazelcast2
+      - hazelcast3
+    environment:
+      - HAZELCAST_SERVERS=hazelcast1:5701,hazelcast2:5701,hazelcast3:5701
+      - CLUSTER_NAME=dev
     networks:
       - ms-net
+
+ logging-service3:
+    build: ./logging-service
+    depends_on:
+      - hazelcast1
+      - hazelcast2
+      - hazelcast3
+    environment:
+      - HAZELCAST_SERVERS=hazelcast1:5701,hazelcast2:5701,hazelcast3:5701
+      - CLUSTER_NAME=dev
+    networks:
+      - ms-net
+
+ counter-service:
+    build: ./counter-service
+    depends_on:
+      - postgres
+    environment:
+      - DB_HOST=postgres
+      - DB_NAME=counterdb
+      - DB_USER=counteruser
+      - DB_PASSWORD=counterpass
+      - DB_PORT=5432
+    networks:
+      - ms-net
+
+volumes:
+  postgres_data:
 
 networks:
   ms-net:

@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 import aiohttp
 import asyncio
 import time
@@ -46,6 +47,20 @@ def run_client(user_id, num_requests, scenario):
 
     asyncio.run(worker())
 
+def get_stats_with_retry(url, retries=5):
+    import time
+    for i in range(retries):
+        try:
+            resp = requests.get(url, timeout=5)
+            if resp.status_code == 200 and resp.text:
+                return resp.json()
+            else:
+                print(f"Stats retry {i+1}: empty or bad status {resp.status_code}")
+        except Exception as e:
+            print(f"Stats retry {i+1}: {e}")
+        time.sleep(1)
+    return {}
+
 if __name__ == "__main__":
     if len(sys.argv) < 4:
         print("Usage: python client.py <scenario> <num_clients> <requests_per_client>")
@@ -55,10 +70,10 @@ if __name__ == "__main__":
     num_clients = int(sys.argv[2])
     num_requests = int(sys.argv[3])
 
-    # Reset перед тестом
-    requests.post(f"{facade_url}/stats/reset")
-    requests.post("http://localhost:8001/reset")
-    requests.post("http://localhost:8002/reset")
+    try:
+        requests.post(f"{facade_url}/stats/reset", timeout=5)
+    except Exception as e:
+        print("Reset failed:", e)
 
     processes = []
     start_total = time.perf_counter()
@@ -85,7 +100,6 @@ if __name__ == "__main__":
     print(f"Total: {total_req:,} req in {total_time:.2f} s")
     print(f"Overall RPS: {total_req / total_time:.0f}")
 
-    # Перевірка балансу
     if scenario == 1:
         for i in range(num_clients):
             r = requests.get(f"{facade_url}/user/user_{i}").json()
@@ -95,8 +109,5 @@ if __name__ == "__main__":
         print(f"Shared balance: {r.get('balance', 'error')}")
         print(f"Expected: {total_req}")
 
-    # Статистика
+    time.sleep(2)
     stats = requests.get(f"{facade_url}/stats").json()
-    print(f"Logging total time: {stats.get('logging_time_total', 0):.3f} s")
-    print(f"Counter total time: {stats.get('counter_time_total', 0):.3f} s")
-    print(f"Processed: {stats.get('requests', 0)}")
