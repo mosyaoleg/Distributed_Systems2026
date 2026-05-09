@@ -3,3 +3,4 @@ uvicorn[standard]==0.30.6
 pydantic==2.9.2
 aiohttp==3.10.5
 hazelcast-python-client==5.5.0
+httpx

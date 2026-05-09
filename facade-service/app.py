@@ -1,90 +1,110 @@
-from typing import Optional
 import os
-import random
 import uuid
-import requests
+import json
+import random
+import logging
+import httpx
+import hazelcast
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
-import logging
 
 app = FastAPI()
 logger = logging.getLogger("facade-service")
 logging.basicConfig(level=logging.INFO)
 
-LOGGING_URLS = os.getenv("LOGGING_SERVICES",
-                         "http://logging-service:8000").split(",")
+CONFIG_SERVER = os.getenv("CONFIG_SERVER_URL", "http://config-server:8000")
+MY_ADDRESS    = os.getenv("MY_ADDRESS", "http://facade-service:8000")
+HZ_SERVERS    = os.getenv("HAZELCAST_SERVERS", "hazelcast1:5701,hazelcast2:5701,hazelcast3:5701").split(",")
+CLUSTER_NAME  = os.getenv("CLUSTER_NAME", "dev")
 
-COUNTER_URL = "http://counter-service:8000"
+hz_client = None
+mq = None
 
-def call_logging(method:str, endpoint: str, json_data=None, retries: int = 3):
-    urls = LOGGING_URLS[:]
-    random.shuffle(urls)
-
-    for attempt in range(retries):
-        for url in urls:
-            full_url = f"{url.rstrip('/')}{endpoint}"
-            try:
-                response = requests.request(
-                    method=method,
-                    url=full_url,
-                    json=json_data,
-                    timeout=3
-                )
-                if response.status_code < 400:
-                    logger.info(f" Logging call to {full_url} succeeded")
-                    return response
-                else:
-                    logger.warning(f" Logging {full_url} rettturned {response.status_code}")
-            except requests.exceptions.RequestException as e:
-                logger.warning(f" Logging {url} unavailable: {e}")
-                continue
-
-        logger.warning(f"Attempt {attempt+1}/{retries} failed for all logging instances")
-
-    raise HTTPException(status_code=503, detail="All logging-service instances are unavailable")
-
-class Transaction(BaseModel):
+class Message(BaseModel):
     user_id: str
     amount: float
-    msg: Optional[str] = None
+    msg: str
+
+class TransactionMessage(BaseModel):
+    transaction_id: str
+    user_id: str
+    amount: float
+    msg: str
+
+def get_service_addresses(service_name: str) -> list[str]:
+    try:
+        r = httpx.get(f"{CONFIG_SERVER}/services/{service_name}", timeout=3)
+        addresses = r.json().get("addresses", [])
+        if not addresses:
+            raise Exception(f"No addresses for {service_name}")
+        return addresses
+    except Exception as e:
+        logger.error(f"[facade] Config-server error for {service_name}: {e}")
+        raise HTTPException(status_code=503, detail=f"Cannot resolve {service_name}")
+
+def pick_random(service_name: str) -> str:
+    return random.choice(get_service_addresses(service_name))
+
+@app.on_event("startup")
+def startup_event():
+    global hz_client, mq
+    hz_client = hazelcast.HazelcastClient(
+        cluster_members=HZ_SERVERS,
+        cluster_name=CLUSTER_NAME
+    )
+    mq = hz_client.get_queue("counter-queue").blocking()
+    logger.info("[facade] Connected to Hazelcast Queue 'counter-queue'")
+    try:
+        r = httpx.post(
+            f"{CONFIG_SERVER}/register",
+            params={"service_name": "facade-service", "address": MY_ADDRESS}
+        )
+        logger.info(f"[facade] Registered in config-server: {r.json()}")
+    except Exception as e:
+        logger.warning(f"[facade] Config-server registration failed: {e}")
 
 @app.post("/transaction")
-def create_transaction(tx: Transaction):
+def post_transaction(message: Message):
     transaction_id = str(uuid.uuid4().int)[:16]
+    try:
+        log_url = pick_random("logging-service")
+        r = httpx.post(f"{log_url}/log", json={
+            "uuid": transaction_id,
+            "msg": message.msg
+        }, timeout=5)
+        logger.info(f"[facade] Logged to {log_url}: {r.status_code}")
+    except Exception as e:
+        logger.error(f"[facade] Logging failed: {e}")
 
-    log_msg = f"msg-{transaction_id[:6]}-{tx.user_id}-{tx.amount}"
-    call_logging("POST", "/log", {"uuid": transaction_id, "msg": log_msg})
-
-    counter_resp = requests.post(
-        f"{COUNTER_URL}/transaction",
-        json={"user_id": tx.user_id, "amount": tx.amount},
-        timeout=3
+    tx_message = TransactionMessage(
+        transaction_id=transaction_id,
+        user_id=message.user_id,
+        amount=message.amount,
+        msg=message.msg
     )
-    counter_resp.raise_for_status()
-    result = counter_resp.json()
+    mq.put(tx_message.json())
+    logger.info(f"[facade] Put to MQ: user={message.user_id}, amount={message.amount}, msg={message.msg}")
 
-    logger.info(f"Transaction {transaction_id} processed. Balance: {result['balance']}")
-    return {
-        "transaction_id": transaction_id,
-        "balance": result["balance"]
-    }
+    return {"transaction_id": transaction_id, "status": "queued"}
 
 @app.get("/logs")
-def get_all_logs():
-    resp = call_logging("GET", "/logs")
-    return resp.json()
+def get_logs():
+    log_url = pick_random("logging-service")
+    try:
+        r = httpx.get(f"{log_url}/logs", timeout=5)
+        return r.json()
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))
 
-@app.get("/user/{user_id}")
-def get_user(user_id: str):
-    resp = requests.get(f"{COUNTER_URL}/user/{user_id}", timeout=3)
-    resp.raise_for_status()
-    return resp.json()
-
-@app.get("/stats")
-def get_stats():
-    resp = requests.get(f"{COUNTER_URL}/stats", timeout=3)
-    resp.raise_for_status()
-    return resp.json()
+@app.get("/balance/{user_id}")
+def get_balance(user_id: str):
+    counter_url = pick_random("counter-service")
+    try:
+        r = httpx.get(f"{counter_url}/user/{user_id}", timeout=5)
+        return r.json()
+    except Exception as e:
+        logger.error(f"[facade] Counter-service unreachable: {e}")
+        return {"user_id": user_id, "balance": None, "error": str(e)}
 
 if __name__ == "__main__":
     import uvicorn
