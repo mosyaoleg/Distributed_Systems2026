@@ -5,3 +5,4 @@ aiohttp==3.10.5
 requests
 hazelcast-python-client
 httpx
+python-consul2

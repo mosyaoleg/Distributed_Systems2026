@@ -1,25 +1,25 @@
 import os
-import uuid
+import consul
+import time
 import json
 import threading
 import logging
-import httpx
 import hazelcast
-from fastapi import FastAPI, HTTPException
 import psycopg2
 from psycopg2.extras import RealDictCursor
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
+from consul_client import get_consul_client, get_config
 
 app = FastAPI()
 logger = logging.getLogger("counter-service")
 logging.basicConfig(level=logging.INFO)
 
-CONFIG_SERVER = os.getenv("CONFIG_SERVER_URL", "http://config-server:8000")
-MY_ADDRESS    = os.getenv("MY_ADDRESS", "http://counter-service:8000")
-HZ_SERVERS    = os.getenv("HAZELCAST_SERVERS", "hazelcast1:5701,hazelcast2:5701,hazelcast3:5701").split(",")
-CLUSTER_NAME  = os.getenv("CLUSTER_NAME", "dev")
+MY_ADDRESS = os.getenv("MY_ADDRESS", "http://counter-service:8000")
+SERVICE_NAME = os.getenv("SERVICE_NAME", "counter-service")
 
 conn = None
+
 
 def get_balance_db(user_id: str) -> float:
     with conn.cursor(cursor_factory=RealDictCursor) as cur:
@@ -33,6 +33,7 @@ def get_balance_db(user_id: str) -> float:
             return 0.0
         return row["balance"]
 
+
 def update_balance_db(user_id: str, amount: float) -> float:
     with conn.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute("""
@@ -44,15 +45,22 @@ def update_balance_db(user_id: str, amount: float) -> float:
         """, (user_id, amount, amount))
         return cur.fetchone()["balance"]
 
+
 def consume_queue():
     logger.info("[counter] Starting Hazelcast MQ Consumer...")
     try:
+        HZ_SERVERS = get_config("hazelcast/servers", 
+                               "hazelcast1:5701,hazelcast2:5701,hazelcast3:5701").split(",")
+        CLUSTER_NAME = get_config("hazelcast/cluster_name", "dev")
+        QUEUE_NAME = get_config("queue/name", "counter-queue")
+
         hz = hazelcast.HazelcastClient(
             cluster_members=HZ_SERVERS,
             cluster_name=CLUSTER_NAME
         )
-        queue = hz.get_queue("counter-queue").blocking()
-        logger.info("[counter] Successfully connected to queue 'counter-queue'. Waiting for messages...")
+        queue = hz.get_queue(QUEUE_NAME).blocking()
+        logger.info(f"[counter] Successfully connected to queue '{QUEUE_NAME}'. Waiting for messages...")
+
         while True:
             try:
                 raw_message = queue.take()
@@ -63,13 +71,36 @@ def consume_queue():
 
                 new_balance = update_balance_db(user_id, amount)
                 logger.info(f"[counter] Balance updated successfully: {user_id} → {new_balance}")
-
             except Exception as e:
                 logger.error(f"[counter] Error processing message: {e}")
-                import time
                 time.sleep(1)
     except Exception as e:
         logger.error(f"[counter] Failed to connect to Hazelcast: {e}")
+
+
+def register_in_consul():
+    try:
+        c = get_consul_client()
+        service_id = f"{SERVICE_NAME}-{os.getenv('HOSTNAME', 'unknown')}"
+        address = MY_ADDRESS.split("://")[-1].split(":")[0]
+        port = int(MY_ADDRESS.split(":")[-1])
+
+        c.agent.service.register(
+            name=SERVICE_NAME,
+            service_id=service_id,
+            address=address,
+            port=port,
+            tags=["python", "fastapi"],
+            check=consul.Check.http(
+                url=f"{MY_ADDRESS}/health",
+                interval="10s",
+                timeout="5s"
+            )
+        )
+        logger.info(f"Registered in Consul: {service_id}")
+    except Exception as e:
+        logger.error(f"Consul registration failed: {e}")
+
 
 @app.on_event("startup")
 def startup_event():
@@ -95,23 +126,11 @@ def startup_event():
             break
         except Exception as e:
             logger.warning(f"DB connection attempt {attempt}/10 failed: {e}")
-            import time
             time.sleep(3)
-    else:
-        logger.error("Failed to connect to PostgreSQL after 10 attempts")
-        raise Exception("Database unavailable")
 
-    try:
-        r = httpx.post(
-            f"{CONFIG_SERVER}/register",
-            params={"service_name": "counter-service", "address": MY_ADDRESS}
-        )
-        logger.info(f"[counter] Registered in config-server: {r.json()}")
-    except Exception as e:
-        logger.warning(f"[counter] Config-server registration failed: {e}")
+    register_in_consul()
+    threading.Thread(target=consume_queue, daemon=True).start()
 
-    t = threading.Thread(target=consume_queue, daemon=True)
-    t.start()
 
 @app.on_event("shutdown")
 def shutdown_event():
@@ -120,6 +139,7 @@ def shutdown_event():
         conn.close()
         logger.info("PostgreSQL connection closed")
 
+
 @app.get("/user/{user_id}")
 def get_user_balance(user_id: str):
     if conn is None:
@@ -127,14 +147,15 @@ def get_user_balance(user_id: str):
     balance = get_balance_db(user_id)
     return {"user_id": user_id, "balance": balance}
 
-@app.get("/stats")
-def get_stats():
-    if conn is None:
-        raise HTTPException(status_code=500, detail="Database not connected")
-    with conn.cursor() as cur:
-        cur.execute("SELECT COUNT(*) as users, SUM(balance) as total_balance FROM balances")
-        row = cur.fetchone()
-    return {"total_users": row[0], "total_balance": row[1] or 0.0}
+
+@app.get("/health")
+def health_check():
+    return {
+        "status": "healthy",
+        "service": SERVICE_NAME,
+        "instance": os.getenv("HOSTNAME", "unknown")
+    }
+
 
 if __name__ == "__main__":
     import uvicorn

@@ -1,9 +1,14 @@
 services:
-  config-server:
-    build: ./config-server
-    container_name: lab4-config-server-1
+  consul:
+    image: hashicorp/consul:1.17
+    container_name: lab5-consul
     ports:
-      - "8500:8000"
+      - "8500:8500"
+      - "8600:8600/tcp"
+      - "8600:8600/udp"
+    command: ["consul", "agent", "-server", "-bootstrap-expect=1", "-ui", "-client=0.0.0.0", "-bind=0.0.0.0", "-data-dir=/consul/data"]
+    volumes:
+      - consul_data:/consul/data
     networks:
       - ms-net
 
@@ -18,10 +23,15 @@ services:
       - postgres_data:/var/lib/postgresql/data
     networks:
       - ms-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U counteruser -d counterdb"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
 
   hazelcast1:
     image: hazelcast/hazelcast:5.5.0
-    container_name: lab4-hazelcast1-1
+    container_name: lab5-hazelcast1-1
     hostname: hazelcast1
     ports:
       - "5701:5701"
@@ -29,13 +39,12 @@ services:
       - HZ_CLUSTER_NAME=dev
       - HZ_NETWORK_JOIN_DISCOVERY_STRATEGY=tcp-ip
       - HZ_NETWORK_JOIN_TCP_IP_MEMBERS=hazelcast1,hazelcast2,hazelcast3
-      - HZ_NETWORK_PUBLIC_ADDRESS=hazelcast1:5701
     networks:
       - ms-net
 
   hazelcast2:
     image: hazelcast/hazelcast:5.5.0
-    container_name: lab4-hazelcast2-1
+    container_name: lab5-hazelcast2-1
     hostname: hazelcast2
     ports:
       - "5702:5701"
@@ -43,7 +52,6 @@ services:
       - HZ_CLUSTER_NAME=dev
       - HZ_NETWORK_JOIN_DISCOVERY_STRATEGY=tcp-ip
       - HZ_NETWORK_JOIN_TCP_IP_MEMBERS=hazelcast1,hazelcast2,hazelcast3
-      - HZ_NETWORK_PUBLIC_ADDRESS=hazelcast2:5701
     networks:
       - ms-net
     depends_on:
@@ -51,7 +59,7 @@ services:
 
   hazelcast3:
     image: hazelcast/hazelcast:5.5.0
-    container_name: lab4-hazelcast3-1
+    container_name: lab5-hazelcast3-1
     hostname: hazelcast3
     ports:
       - "5703:5701"
@@ -59,7 +67,6 @@ services:
       - HZ_CLUSTER_NAME=dev
       - HZ_NETWORK_JOIN_DISCOVERY_STRATEGY=tcp-ip
       - HZ_NETWORK_JOIN_TCP_IP_MEMBERS=hazelcast1,hazelcast2,hazelcast3
-      - HZ_NETWORK_PUBLIC_ADDRESS=hazelcast3:5701
     networks:
       - ms-net
     depends_on:
@@ -67,86 +74,79 @@ services:
 
   logging-service1:
     build: ./logging-service
-    container_name: lab4-logging-service1-1
+    container_name: lab5-logging-service1-1
     depends_on:
-      - config-server
+      - consul
       - hazelcast1
     environment:
-      - HAZELCAST_SERVERS=hazelcast1:5701,hazelcast2:5701,hazelcast3:5701
-      - CLUSTER_NAME=dev
-      - CONFIG_SERVER_URL=http://config-server:8000
+      - CONSUL_HOST=consul
       - MY_ADDRESS=http://logging-service1:8000
+      - SERVICE_NAME=logging-service
     networks:
       - ms-net
 
   logging-service2:
     build: ./logging-service
-    container_name: lab4-logging-service2-1
+    container_name: lab5-logging-service2-1
     depends_on:
-      - config-server
+      - consul
       - hazelcast1
     environment:
-      - HAZELCAST_SERVERS=hazelcast1:5701,hazelcast2:5701,hazelcast3:5701
-      - CLUSTER_NAME=dev
-      - CONFIG_SERVER_URL=http://config-server:8000
+      - CONSUL_HOST=consul
       - MY_ADDRESS=http://logging-service2:8000
+      - SERVICE_NAME=logging-service
     networks:
       - ms-net
 
   logging-service3:
     build: ./logging-service
-    container_name: lab4-logging-service3-1
+    container_name: lab5-logging-service3-1
     depends_on:
-      - config-server
+      - consul
       - hazelcast1
     environment:
-      - HAZELCAST_SERVERS=hazelcast1:5701,hazelcast2:5701,hazelcast3:5701
-      - CLUSTER_NAME=dev
-      - CONFIG_SERVER_URL=http://config-server:8000
+      - CONSUL_HOST=consul
       - MY_ADDRESS=http://logging-service3:8000
+      - SERVICE_NAME=logging-service
     networks:
       - ms-net
 
   counter-service:
     build: ./counter-service
-    container_name: lab4-counter-service-1
+    container_name: lab5-counter-service-1
     depends_on:
-      - config-server
+      - consul
       - postgres
       - hazelcast1
     environment:
+      - CONSUL_HOST=consul
       - DB_HOST=postgres
       - DB_NAME=counterdb
       - DB_USER=counteruser
       - DB_PASSWORD=counterpass
-      - DB_PORT=5432
-      - HAZELCAST_SERVERS=hazelcast1:5701,hazelcast2:5701,hazelcast3:5701
-      - CLUSTER_NAME=dev
-      - CONFIG_SERVER_URL=http://config-server:8000
       - MY_ADDRESS=http://counter-service:8000
+      - SERVICE_NAME=counter-service
     networks:
       - ms-net
 
   facade-service:
     build: ./facade-service
-    container_name: lab4-facade-service-1
+    container_name: lab5-facade-service-1
     ports:
       - "8000:8000"
     depends_on:
-      - config-server
-      - logging-service1
-      - counter-service
+      - consul
       - hazelcast1
     environment:
-      - HAZELCAST_SERVERS=hazelcast1:5701,hazelcast2:5701,hazelcast3:5701
-      - CLUSTER_NAME=dev
-      - CONFIG_SERVER_URL=http://config-server:8000
+      - CONSUL_HOST=consul
       - MY_ADDRESS=http://facade-service:8000
+      - SERVICE_NAME=facade-service
     networks:
       - ms-net
 
 volumes:
   postgres_data:
+  consul_data:
 
 networks:
   ms-net:
